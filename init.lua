@@ -48,7 +48,9 @@ local config = {
 	-- advancing to the next. A fixed interval is simple and maintainable;
 	-- real copper randomises this over a long period. Stage 4 (oxidized)
 	-- is terminal. Lower this while testing if you want to watch it change.
-	seconds_per_stage = 1200, -- 20 minutes per step
+	-- 4 h is the midpoint between the old 20 min (aged too fast to bond
+	-- with) and Minecraft's ~7 h 40 m average per stage.
+	seconds_per_stage = 14400, -- 4 hours per step
 
 	-- Chest sorter. The golem gathers like items together: it finds a stack
 	-- sitting in the "wrong" chest within chest_radius, carries it to the chest
@@ -88,6 +90,24 @@ local config = {
 	-- do, the golem visibly settles: shorter, rarer strolls and longer rests,
 	-- and it stops drifting away from the chests it tends. 0 = always restless.
 	calm_after        = 5,
+
+	-- Player awareness -- ported from Mineclonia's mcl_mobs "head swivel",
+	-- the exact mechanism its iron golem and villagers use to watch nearby
+	-- players, with two deliberate deviations: it may notice anyone in one
+	-- 8-node band (no always-on close range), and ONLY while standing idle --
+	-- never mid-stroll or on an errand. It tracks with the head alone (the
+	-- body never turns) and loses interest after stare_time.
+	-- Both timings are in SECONDS and independent of the server step rate.
+	-- mcl_mobs instead rolls per-step dice scaled by a "curiosity" number,
+	-- which is why its villagers stare nearly nonstop: at their odds a mob
+	-- re-notices you a fraction of a second after losing interest.
+	stare_enabled     = true,
+	stare_time        = 2,    -- mean seconds one stare lasts (each is rolled in
+	                          -- 0.5x..1.5x of this, never longer)
+	stare_gap         = 12,   -- mean seconds of minding its own business between
+	                          -- stares, while someone is in range
+	stare_gap_min     = 5,    -- hard floor under that gap, so it can never glance
+	                          -- away and immediately snap back to staring
 }
 
 --------------------------------------------------------------------------------
@@ -791,8 +811,7 @@ end
 -- B3. Movement AI (simple self-contained state machine)
 ----------------------------------------
 --
--- Four modes, no pathfinding, no mob framework -- just velocity + yaw +
--- animation swaps:
+-- A handful of modes, no mob framework -- just velocity + yaw + animation swaps:
 --   "idle"      stand still for a random pause
 --   "walk"      stroll a random heading for a random burst
 --   "to_source" head to the chest holding a misplaced stack (planned every
@@ -800,13 +819,17 @@ end
 --   "to_dest"   carry that stack to its home chest and deposit it, with
 --               particles over the chest; overflow/unreachable items are dropped
 --
+-- Head-swivel player watching (section B3a) is NOT a mode: like mcl_mobs it
+-- rides on top of whatever the golem is doing, moving only the head bone.
+--
 -- Fields on `self`:
---   _mode           : one of the four strings above
+--   _mode           : one of the strings above
 --   _mode_timer     : seconds left in the current mode
 --   _job            : { src, name, dest } the current sort job
 --   _carry          : ItemStack being carried from source to destination
 --   _organize_cool  : seconds until the next sort trip
 --   _anim           : animation currently playing (avoid pointless resets)
+--   _watch          : name of the player currently being watched (head swivel)
 
 local function set_anim(self, name)
 	if self._anim == name then return end -- don't restart a looping animation
@@ -1039,6 +1062,166 @@ local function start_idle(self)
 	set_anim(self, math.random() < 0.4 and "look" or "stand")
 end
 
+----------------------------------------
+-- B3a. Player awareness (head swivel)
+----------------------------------------
+--
+-- The AIMING is ported from Mineclonia's mcl_mobs head swivel -- the mechanism
+-- behind its iron golem's and villagers' player-watching (mcl_mobs/effects.lua,
+-- who_are_you_looking_at + check_head_swivel): eye-to-eye at the target's real
+-- eye_height, no line-of-sight test, and the body NEVER turns -- past the
+-- 60-degree neck limit the head just drifts back to centre (old * 0.9 per
+-- step). Same two-stage smoothing: a 0.3 lerp per step over a 0.1 s engine
+-- interpolation, with their half-degree resend filter.
+--
+-- The SCHEDULING is ours (see the stare_* config). mcl_mobs rolls per-step
+-- dice scaled by "curiosity", which at any playable value re-locks a target
+-- within a fraction of a second of dropping it -- their mobs effectively stare
+-- forever, and ours inherited that: it would start easing its head home, then
+-- snap back mid-glide. We instead schedule in seconds (mean stare, mean gap,
+-- hard minimum gap), and only ever watch while standing idle.
+--
+-- Adapted to this rig (mcl_mobs rigs have a dedicated head CONTROL bone they
+-- override absolutely; our generated model has none):
+--   * we override the "head" bone RELATIVE to the playing animation. During
+--     "stand"/"walk" its channel holds rest, so the override alone aims it;
+--     the idle "look" clip WOULD fight it, so while watching someone we hold
+--     "stand". Freeze poses and the leash snap the override off entirely.
+--   * SIGNS (verified in-game July 27): bone-override eulers do NOT follow
+--     make_model.py's quaternion convention (b3d keys are effectively
+--     conjugated on import -- mirroring them made the golem look AWAY); the
+--     override path uses the engine's own convention, the same one mcl_mobs'
+--     rigs see, so their aim formulas apply verbatim: +pitch looks DOWN,
+--     +yaw turns RIGHT.
+
+local GOLEM_EYE_Y    = 13 / 16       -- our eye row, in nodes (mcl: head_eye_height)
+-- One 8-node band, scheduled throughout. Deviation from mcl_mobs, which ALWAYS
+-- locks onto anyone within 4 nodes and only rolls dice out to 8: that inner
+-- lock re-acquired instantly, so standing close meant being stared at nonstop
+-- no matter how short stare_time was. A stare also breaks if the player walks
+-- clear of this radius (+2 of slack), which mcl_mobs never checks.
+local WATCH_RADIUS   = 8
+local HEAD_ROT_LIMIT = math.pi / 3   -- mcl_mobs' 60-degree neck limit
+local HALF_DEG       = math.rad(0.5)
+
+local function norm_radians(a) -- mcl_util.norm_radians
+	a = a % (2 * math.pi)
+	if a >= math.pi then a = a - 2 * math.pi end
+	return a
+end
+
+-- who_are_you_looking_at(), reduced to what a golem has (no attack target, no
+-- mate, no driver, players only): keep or drop the current lock, else maybe
+-- acquire one. Both rolls are dtime-scaled, so a stare averages stare_time
+-- seconds and the pause after it at least stare_gap_min, whatever the server's
+-- step rate -- unlike the original's per-step dice.
+local function update_watch_target(self, pos, dtime)
+	if self._watch then
+		local player = core.get_player_by_name(self._watch)
+		local gone = not player or player:get_hp() <= 0
+			or vector.distance(player:get_pos(), pos) > WATCH_RADIUS + 2
+		-- A counted-down duration rather than a per-step chance: a chance roll is
+		-- memoryless, so however short the average, it still deals out the odd
+		-- very long stare. This bounds every stare to 0.5x..1.5x stare_time.
+		self._stare_left = (self._stare_left or 0) - dtime
+		if gone or self._stare_left <= 0 then
+			self._watch = nil
+			-- Then genuinely look away for a while. Without this floor the golem
+			-- eases its head home and re-notices the same player mid-glide, which
+			-- reads as one endless stare with a hitch in it.
+			self._stare_cool = config.stare_gap_min
+		end
+		return
+	end
+	if (self._stare_cool or 0) > 0 then
+		self._stare_cool = self._stare_cool - dtime
+		return
+	end
+	if math.random() >= dtime / config.stare_gap then return end
+	for _, player in ipairs(core.get_connected_players()) do
+		if vector.distance(player:get_pos(), pos) < WATCH_RADIUS
+				and player:get_hp() > 0 then
+			self._watch = player:get_player_name()
+			self._stare_left = config.stare_time * (0.5 + math.random())
+			return
+		end
+	end
+end
+
+-- Fully release the head bone so the "look" clip and freeze poses own it again.
+local function drop_head_override(self)
+	if self.object.set_bone_override then
+		self.object:set_bone_override("head", {})
+	end
+	self._head_pitch, self._head_yaw = nil, nil
+end
+
+-- Snap the watching off outright (freeze poses and the leash own the golem).
+local function stop_watching(self)
+	self._watch = nil
+	if self._head_pitch then drop_head_override(self) end
+end
+
+-- check_head_swivel(), run every AI step. `can_watch` gates only the WATCHING:
+-- deviation from mcl_mobs, whose mobs swivel while they path and work -- ours
+-- watches people only when it has nothing better to do (see the call site), so
+-- a golem on an errand keeps its eyes front. The easing still runs when the
+-- gate closes, so the head glides back to rest instead of snapping.
+local function update_head_swivel(self, dtime, can_watch)
+	if not self.object.set_bone_override then return end -- pre-5.9 engine
+	local pos = self.object:get_pos()
+	if not pos then return end
+	if config.stare_enabled and can_watch then
+		update_watch_target(self, pos, dtime)
+	else
+		self._watch = nil
+	end
+
+	local oldp = self._head_pitch or 0
+	local oldy = self._head_yaw or 0
+	local newp, newy
+
+	local player = self._watch and core.get_player_by_name(self._watch)
+	if player then
+		local eye = player:get_properties().eye_height or 1.5
+		local dir = vector.direction(
+			vector.offset(pos, 0, GOLEM_EYE_Y, 0),
+			vector.offset(player:get_pos(), 0, eye, 0))
+		-- mcl_mobs' aim formulas VERBATIM -- see the sign note in the header.
+		local yaw   = norm_radians(self.object:get_yaw() + math.atan2(dir.x, dir.z))
+		local pitch = math.asin(-dir.y)
+		if yaw < -HEAD_ROT_LIMIT or yaw > HEAD_ROT_LIMIT then
+			newp, newy = oldp * 0.9, oldy * 0.9 -- behind the neck limit: drift home
+		else
+			newp = (pitch - oldp) * 0.3 + oldp
+			newy = (yaw   - oldy) * 0.3 + oldy
+		end
+		-- The idle "look" clip animates the head; while actually watching
+		-- someone, hold "stand" so the override alone owns the aim.
+		if self._anim == "look" then set_anim(self, "stand") end
+	elseif oldp ~= 0 or oldy ~= 0 then
+		newp, newy = oldp * 0.9, oldy * 0.9 -- lost interest: drift back to rest
+	else
+		return -- at rest, nobody watched: nothing to do
+	end
+
+	if not player and math.abs(newp) < HALF_DEG and math.abs(newy) < HALF_DEG then
+		drop_head_override(self) -- eased all the way home: free the bone
+		return
+	end
+	self._head_pitch, self._head_yaw = newp, newy
+	if math.abs(newp - oldp) < HALF_DEG and math.abs(newy - oldy) < HALF_DEG then
+		return -- change too small to resend (their half-degree filter)
+	end
+	self.object:set_bone_override("head", {
+		rotation = {
+			vec = { x = newp, y = newy, z = 0 },
+			absolute = false,
+			interpolation = 0.1,
+		},
+	})
+end
+
 -- Copper sparkles over a chest the golem just sorted into.
 local function work_particles(chest_pos)
 	core.add_particlespawner({
@@ -1085,13 +1268,26 @@ end
 
 -- Destroy the golem (killable like an iron golem): drop its loot + whatever it
 -- was carrying, clean up its cosmetics, and remove it.
-local DEATH_DROP_MIN, DEATH_DROP_MAX = 1, 3 -- copper ingots dropped on death
+-- Loot table in the shape mcl_mobs uses (see mobs_mc/chicken.lua): a list of
+-- entries, each rolled independently -- `chance` is the 1-in-N odds the entry
+-- drops at all, then a count in min..max. A hen is one guaranteed meat plus a
+-- 0-2 feather roll, so it sometimes drops just meat and sometimes both; the
+-- golem is the same shape, a guaranteed 2 ingots plus a coin-flip third.
+local DEATH_DROPS = {
+	{ name = "mcl_copper:copper_ingot", chance = 1, min = 2, max = 2 },
+	{ name = "mcl_copper:copper_ingot", chance = 2, min = 1, max = 1 },
+}
+
 local function golem_die(self)
 	local pos = self.object:get_pos()
 	if pos then
 		drop_item(pos, self._carry)        -- never swallow a carried item
-		for _ = 1, math.random(DEATH_DROP_MIN, DEATH_DROP_MAX) do
-			core.add_item(pos, "mcl_copper:copper_ingot")
+		for _, drop in ipairs(DEATH_DROPS) do
+			if math.random() < 1 / drop.chance then
+				for _ = 1, math.random(drop.min, drop.max) do
+					core.add_item(pos, drop.name)
+				end
+			end
 		end
 		scrape_particles(pos)              -- copper bursts apart
 	end
@@ -1305,6 +1501,88 @@ local function plan_reorder_nearby(self, chests)
 	end
 end
 
+----------------------------------------
+-- B3b. Entity push-apart (no overlapping golems)
+----------------------------------------
+--
+-- Ported from Mineclonia's mcl_mobs entity pushing (physics.lua,
+-- get_cbox_for_collision + common_collision + check_collision) -- the same
+-- soft separation Minecraft uses. Note mcl_mobs deliberately keeps
+-- collide_with_objects = false even for its mobs (hard engine collision jams
+-- pathing); instead, every step an entity overlapping another pushable box
+-- adds a repulsion velocity away from it -- (1/d)^0.333 * 0.75 along the line
+-- between centres, with a +-0.05 jitter so perfectly stacked entities break
+-- apart. The golem is pushed by other golems, mcl_mobs mobs, and players.
+-- (mcl mobs are not pushed BY golems -- their predicate only sees is_mob
+-- entities -- but the overlap still resolves because our side yields.)
+-- A frozen (fully oxidized) golem is immovable: it takes no push, and movers
+-- shove themselves off it. The cramming-damage part was NOT ported.
+
+local GOLEM_CBOX = base_visual_properties().collisionbox
+
+-- get_cbox_for_collision, widened to recognise our own kind. CROSS-GAME NOTE:
+-- the original reads `entity.collisionbox`, which only Mineclonia keeps on the
+-- luaentity -- VoxeLibre stores it under initial_properties, so that field is
+-- nil there and its mobs would never register as overlapping. We ask the
+-- ENGINE for the box instead (get_properties), which is right in both games
+-- and for players. `pushable` exists in both; `dead` is Mineclonia-only and
+-- simply reads as "not dead" under VoxeLibre.
+local function push_cbox(obj)
+	local entity = obj:get_luaentity()
+	if entity then
+		if entity.name == "copper_golem:golem" then return GOLEM_CBOX end
+		if not (entity.is_mob and entity.pushable and not entity.dead) then return end
+	elseif not obj:is_player() then
+		return
+	end
+	local props = obj:get_properties()
+	return props and props.collisionbox
+end
+
+local function cbox_intersect(cbox, pos, cbox1, pos1)
+	return cbox[1] + pos.x <= pos1.x + cbox1[4]
+		and cbox[2] + pos.y <= pos1.y + cbox1[5]
+		and cbox[3] + pos.z <= pos1.z + cbox1[6]
+		and cbox[4] + pos.x >= pos1.x + cbox1[1]
+		and cbox[5] + pos.y >= pos1.y + cbox1[2]
+		and cbox[6] + pos.z >= pos1.z + cbox1[3]
+end
+
+-- Weight. mcl_mobs pushing has no mass -- every pushable mob yields at the
+-- same rate (even their iron golem). Deviation: a copper golem is a walking
+-- block of metal, so it resists most of the shove. 0 = light mob, 1 =
+-- immovable. Golem-vs-golem separation still works at high values -- both
+-- keep nudging until their boxes part -- it just takes visibly longer, which
+-- reads as two heavy things grinding past each other.
+local PUSH_RESISTANCE = 0.6
+
+-- common_collision, verbatim numbers; returns the repulsion to add to velocity.
+local function push_apart(self, pos)
+	local cbox = GOLEM_CBOX
+	local w = cbox[4] - cbox[1]
+	local x, z = 0, 0
+	-- The table form, not 5.9's objects_inside_radius iterator: it matches the
+	-- rest of this mod and keeps us off an engine floor VoxeLibre doesn't declare.
+	for _, object in ipairs(core.get_objects_inside_radius(pos, w + 1.0)) do
+		if object ~= self.object and not object:get_attach() then
+			local cbox1 = push_cbox(object)
+			local pos1 = cbox1 and object:get_pos()
+			if pos1 and cbox_intersect(cbox, pos, cbox1, pos1) then
+				local dx = pos1.x - pos.x + math.random() * 0.10 - 0.05
+				local dz = pos1.z - pos.z + math.random() * 0.10 - 0.05
+				local bw = math.max(cbox1[6] - cbox1[3], cbox1[4] - cbox1[1])
+				local d = math.sqrt(dx * dx + dz * dz) / (bw + w)
+				if d > 0.01 then
+					local v = (1 / d) ^ 0.333 * 0.75
+					x = x - dx / d * v
+					z = z - dz / d * v
+				end
+			end
+		end
+	end
+	return x, z
+end
+
 -- Per-step AI update.
 local function update_movement(self, dtime)
 	-- Watchdog: a chest lid is only meant to be held open for the brief dwell. If
@@ -1330,6 +1608,7 @@ local function update_movement(self, dtime)
 	local anchor = leash_anchor(self)
 	if anchor then
 		close_chest_lid(self)
+		stop_watching(self)                   -- rope trumps people-watching
 		self._job = nil
 		self._pickup = nil                    -- drop any in-progress ground pickup
 		self._sort = nil                      -- drop any in-progress chest reorder
@@ -1356,6 +1635,7 @@ local function update_movement(self, dtime)
 	-- fresh pose if it ever freezes again.
 	if speed_factor <= 0 then
 		close_chest_lid(self) -- don't freeze mid-interaction leaving a lid open
+		stop_watching(self)   -- the pose owns the head bone; snap the override off
 		if self._sort then    -- seizing up mid-reorder: return the carry, drop the job
 			if self._carry and not self._carry:is_empty() then
 				stash_or_drop(self, self.object:get_pos())
@@ -1374,6 +1654,13 @@ local function update_movement(self, dtime)
 		self._boost_timer = self._boost_timer - dtime
 		speed_factor = speed_factor * LIGHTNING_BOOST
 	end
+
+	-- Head swivel. It may only WATCH someone while standing idle: strolling
+	-- ("walk") and every errand mode (to_source/to_dest/to_item/to_sortchest)
+	-- keep its eyes front, so a golem on the job looks busy, not distractible.
+	-- Called unconditionally regardless, so the head still eases home smoothly
+	-- when a stare is cut short by work arriving.
+	update_head_swivel(self, dtime, (self._mode or "idle") == "idle")
 
 	self._mode_timer    = (self._mode_timer or 0) - dtime
 	self._organize_cool = (self._organize_cool or 0) - dtime
@@ -1792,6 +2079,22 @@ local golem_def = {
 		-- (B3) Movement AI; chest sorting (B2) runs from its to_source/to_dest states.
 		update_movement(self, dtime)
 
+		-- (B3b) Soft push-apart, added on top of whatever velocity the mode
+		-- logic just set, so overlapping golems/mobs/players separate. A frozen
+		-- statue is immovable; attached objects are exempt like in mcl_mobs.
+		if (STAGE_SPEED[self._stage] or 1) > 0 and not self.object:get_attach() then
+			local pos = self.object:get_pos()
+			if pos then
+				local px, pz = push_apart(self, pos)
+				if px ~= 0 or pz ~= 0 then
+					local w = 1 - PUSH_RESISTANCE -- heavy: most of the shove is resisted
+					local v = self.object:get_velocity()
+					self.object:set_velocity({
+						x = v.x + px * w, y = v.y, z = v.z + pz * w })
+				end
+			end
+		end
+
 		-- (B1) Oxidation -------------------------------------------------------
 		if not self._waxed and self._stage < NUM_STAGES then
 			-- Water contact accelerates oxidation (waxed golems skip this block).
@@ -1876,9 +2179,14 @@ local golem_def = {
 	-- excluded: the engine never fall-damages a luaentity and HP only drops here.
 	on_punch = function(self, puncher, _tflp, _caps, _dir, damage)
 		local pos = self.object:get_pos()
-		if pos and puncher and puncher:get_pos() then -- a little knockback
-			self.object:add_velocity(
-				vector.multiply(vector.direction(puncher:get_pos(), pos), 3))
+		-- Knockback: Mineclonia's iron golem has knockback_resistance = 1.0 --
+		-- hits never budge it -- and a block of copper on legs is just as
+		-- planted. Same convention: 1 = immune, 0 = the old full 3 nodes/s shove.
+		local KNOCKBACK_RESISTANCE = 1.0
+		if KNOCKBACK_RESISTANCE < 1 and pos and puncher and puncher:get_pos() then
+			self.object:add_velocity(vector.multiply(
+				vector.direction(puncher:get_pos(), pos),
+				3 * (1 - KNOCKBACK_RESISTANCE)))
 		end
 		local hp = self.object:get_hp() - (damage or 0)
 		if hp <= 0 then

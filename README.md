@@ -24,14 +24,16 @@ deliberately don't spawn one.
 | Feature | In game |
 |---|---|
 | **Chest sorting** | Keeps the chests around it organised: it gathers each item into the chest that already holds the **most** of it, then physically rearranges every chest into **creative-inventory order** (like items together, families grouped), merging partial stacks. A large **double chest** is treated as one. You can watch it open the lid and carry each stack by hand. **→ [How the sorting works](#how-the-sorting-works).** |
-| **Oxidation** | Visually ages normal → exposed → weathered → oxidized over time (default **20 min/stage**, configurable). Each stage is **slower** (100% / 75% / 50% / frozen); a fully oxidized golem seizes up. Irreversible by time. |
+| **Oxidation** | Visually ages normal → exposed → weathered → oxidized over time (default **4 h/stage**, configurable). Each stage is **slower** (100% / 75% / 50% / frozen); a fully oxidized golem seizes up. Irreversible by time. |
 | **De-oxidation (axe)** | **Right-click** with an **axe** to scrape it back one stage (strips wax first). Stars sparkle; it costs one axe durability; it never deals damage. |
 | **Waxing (honeycomb)** | Right-click with a **honeycomb** to permanently halt oxidation at the current stage. |
 | **Lightning** | A lightning strike purges **all** oxidation back to pristine and briefly hyper-charges its speed. |
-| **Killable** | It has HP — about **7 diamond-sword hits** (other weapons scale by their damage). On death it drops one copper ingot plus whatever it was carrying. It takes **no fall damage**. |
+| **Killable** | It has HP — about **7 diamond-sword hits** (other weapons scale by their damage). On death it drops **2–3 copper ingots** plus whatever it was carrying. It takes **no fall damage**. |
 | **Water** | It won't walk off dry land into water, but if it ends up submerged it trudges along the bottom (it never drowns). Standing in water makes it oxidise faster — unless waxed. |
 | **Wandering** | Between chest trips it strolls and idles, occasionally turning its head to look around, climbing 1-block steps along the way. |
+| **Player-aware** | While **standing idle** it sometimes notices a player within 8 nodes and **looks you in the eyes** for a couple of seconds — the same head-swivel Mineclonia's iron golem and villagers use, tracking with its head alone and never turning its body. A golem that's strolling, fetching, or sorting keeps its eyes front: work comes first. |
 | **Pathfinding** | When heading to a chest it uses the engine's A* pathfinder (the same one Mineclonia's mobs/villagers use) to route **around** walls. If a chest is sealed off with no way to it, the golem gives up at once and looks for other work instead of grinding against the wall. |
+| **No stacking, but heavy** | Golems **push each other apart** instead of overlapping (the same soft entity-pushing Mineclonia's own mobs use) — a crowd spreads out rather than standing inside one another. But it's a block of copper on legs: it resists most of a shove from mobs or players, punches never knock it back at all (full knockback resistance, like the iron golem), and a frozen statue won't budge, period. |
 
 ## How the sorting works
 
@@ -108,12 +110,13 @@ copper_golem/
 
 Edit the `config` table at the top of `init.lua`:
 
-- `seconds_per_stage = 1200` — oxidation pace; drop to e.g. `30` to watch it age.
+- `seconds_per_stage = 14400` — oxidation pace (4 h/stage, midway between the old 20 min and Minecraft's ~7 h 40 m average); drop to e.g. `30` to watch it age.
 - `chest_radius = 8` — how far it looks for chests to sort (kept small so it stays within one room rather than couriering items between rooms).
 - `organize_cooldown = 6` — seconds between sort trips.
 - `path_recheck = 1.5` — seconds between recomputing the route to a chest.
 - `unreachable_ttl = 20` — seconds it ignores a chest it couldn't path to.
 - `chest_dwell`, `seek_timeout`, `walk_speed` / `seek_speed`, idle/walk burst times.
+- `stare_enabled`, `stare_time = 2`, `stare_gap = 12`, `stare_gap_min = 5` — the player-watching (Mineclonia's iron-golem/villager head swivel, but scheduled in seconds rather than their per-step "curiosity" dice, which stare essentially nonstop). Mean seconds per stare, mean seconds between stares, and the hard floor under that gap.
 
 Combat/visual tunables live next to their code: `hp_max` (entity properties),
 the `STAGE_SPEED` table, `LIGHTNING_BOOST*`, `WATER_OXIDATION_MULT`, and the
